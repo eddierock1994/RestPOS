@@ -1,4 +1,5 @@
 // Billing screen: hall tabs + floor plan on the left, selected table's order on the right.
+import { showActivity } from './operations.js';
 import { api, state, esc, cur, money, qtyFmt, h, toast, toastErr, modal, confirmBox, askPin, loadMenu } from './api.js';
 import { renderFloor } from './floor.js';
 import { printOrder } from './print.js';
@@ -46,8 +47,8 @@ export function mountBilling(root) {
     const t = currentTable();
     if (!t) return;
     const o = v.order;
-    const floorSig = `${t.item_count || 0}|${Number(t.amount || 0).toFixed(2)}|${t.bill_no || ''}`;
-    const orderSig = `${o?.items.length || 0}|${Number(o?.totals.subtotal || 0).toFixed(2)}|${o?.bill_no || ''}`;
+    const floorSig = `${t.item_count || 0}|${Number(t.amount || 0).toFixed(2)}|${t.bill_no || ''}|${t.revision || 0}`;
+    const orderSig = `${o?.items.length || 0}|${Number(o?.totals.subtotal || 0).toFixed(2)}|${o?.bill_no || ''}|${o?.revision || 0}`;
     const typing = pane.contains(document.activeElement) && document.activeElement.tagName === 'INPUT' && document.activeElement.value;
     if (floorSig !== orderSig && !typing) loadOrder();
   }
@@ -108,6 +109,7 @@ export function mountBilling(root) {
       <div class="op-head">
         <div class="row"><span class="op-title">${esc(t.name)}</span><span class="muted">${esc(t.hall_name)} · ${t.seats} seats</span>
           <span class="spacer"></span><span class="badge ${status}">${esc(statusText)}</span></div>
+        ${o?.waiter ? `<div class="muted">Waiter: ${esc(o.waiter)}</div>` : ''}
         <div class="row" style="margin-top:8px">
           ${status === 'free' ? '<button class="btn btn-sm btn-warn" data-a="busy">Mark as occupied</button>' : ''}
           ${status !== 'free' && !items.length ? '<button class="btn btn-sm" data-a="free">Clear table (free)</button>' : ''}
@@ -139,6 +141,7 @@ export function mountBilling(root) {
       </div>
       ${items.length ? totalsHtml(o.totals) : ''}
       <div class="op-actions">
+        ${o ? '<button class="btn" data-a="kitchen">Send to kitchen</button><button class="btn" data-a="activity">Order history</button>' : ''}
         <button class="btn btn-lg btn-primary" data-a="print" ${items.length ? '' : 'disabled'}>${o?.bill_no ? 'Reprint bill' : 'Print bill'}</button>
         <button class="btn btn-lg btn-success" data-a="settle" ${items.length ? '' : 'disabled'}>Settle &amp; clear</button>
       </div>`;
@@ -147,13 +150,25 @@ export function mountBilling(root) {
     pane.querySelectorAll('tr[data-line]').forEach((tr) => {
       const id = tr.dataset.line;
       const input = tr.querySelector('input');
-      const setQty = (q) => api('PATCH', `/api/order-items/${id}`, { qty: Math.max(0, q) }).then(afterChange, toastErr);
+      const setQty = async (q) => {
+        const expected = { orderId: o.id, revision: o.revision };
+        let reason = '';
+        if (q < items.find((i) => String(i.id) === id).qty) {
+          reason = await modal('Reason for reducing / removing item', (body, close) => {
+            body.innerHTML = '<form><label class="field">Reason<input required maxlength="300"></label><button class="btn">Save change</button></form>';
+            body.querySelector('form').onsubmit = (e) => { e.preventDefault(); close(body.querySelector('input').value.trim()); };
+          });
+          if (!reason) return;
+        }
+        try { afterChange(await api('PATCH', `/api/order-items/${id}`, { qty: Math.max(0, q), reason, ...expected })); }
+        catch (e) { toastErr(e); await loadOrder(); }
+      };
       tr.querySelectorAll('[data-q]').forEach((b) => (b.onclick = () => setQty(Number(input.value) + Number(b.dataset.q))));
       input.onchange = () => setQty(Number(input.value));
-      tr.querySelector('[data-del]').onclick = () => api('DELETE', `/api/order-items/${id}`).then(afterChange, toastErr);
+      tr.querySelector('[data-del]').onclick = () => setQty(0);
     });
     const disc = pane.querySelector('input.disc');
-    if (disc) disc.onchange = () => api('PATCH', `/api/tables/${t.id}/order`, { discountPct: Number(disc.value) || 0 }).then(afterChange, toastErr);
+    if (disc) disc.onchange = () => api('PATCH', `/api/tables/${t.id}/order`, { discountPct: Number(disc.value) || 0, orderId: o.id, revision: o.revision }).then(afterChange, toastErr);
     setupSearch();
     renderQuick();
   }
@@ -263,6 +278,13 @@ export function mountBilling(root) {
   // ---------- actions ----------
   const actions = {
     add() {},
+    async kitchen() {
+      try {
+        const r = await api('POST', `/api/tables/${v.tableId}/kot`, {});
+        toast(r.message); await loadOrder();
+      } catch (e) { toastErr(e); }
+    },
+    async activity() { if (v.order) await showActivity(v.order.id); },
     async busy() {
       await api('POST', `/api/tables/${v.tableId}/busy`, { busy: true }).catch(toastErr);
       await refreshFloor(); await loadOrder();
@@ -286,7 +308,7 @@ export function mountBilling(root) {
         body.innerHTML = `
           <p class="muted">Select payment mode. The table will be cleared.</p>
           <div class="pay-modes">${PAY_MODES.map((m) => `<button class="btn ${m === mode ? 'active' : ''}" data-m="${m}">${m}</button>`).join('')}</div>
-          <label class="field" style="margin-top:14px">Waiter name<input class="waiter" list="waiterlist" maxlength="40" autocomplete="off">
+          <label class="field" style="margin-top:14px">Waiter name<input class="waiter" list="waiterlist" maxlength="50" autocomplete="off" value="${esc(o.waiter || '')}" ${o.waiter ? 'readonly' : ''}>
             <datalist id="waiterlist">${waiters.map((w) => `<option value="${esc(w)}">`).join('')}</datalist></label>
           <label class="check" style="margin-top:14px"><input type="checkbox" class="print" ${o.bill_no ? '' : 'checked'}> Print bill</label>
           <div class="actions"><button class="btn" data-x>Cancel</button><button class="btn btn-success btn-lg" data-ok>Settle &amp; clear</button></div>`;

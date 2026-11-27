@@ -9,6 +9,7 @@ const { buildReceipt, buildTestPage, buildClosingReport } = require('./escpos');
 const printer = require('./printer');
 const { analytics } = require('./analytics');
 const closings = require('./closings');
+const { createMobile, validateKitchen } = require('./mobile');
 
 const ROOT = path.join(__dirname, '..');
 const PUBLIC_DIR = path.join(ROOT, 'public');
@@ -35,15 +36,18 @@ function createApp({ dataDir = process.env.POS_DATA_DIR || path.join(ROOT, 'data
   const tokens = new Map();
 
   // ---------- helpers ----------
+  let transactionDepth = 0;
   const tx = (fn) => {
+    if (transactionDepth) return fn();
     db.exec('BEGIN IMMEDIATE');
-    try { const r = fn(); db.exec('COMMIT'); return r; } catch (e) { db.exec('ROLLBACK'); throw e; }
+    transactionDepth++;
+    try { const r = fn(); db.exec('COMMIT'); return r; } catch (e) { db.exec('ROLLBACK'); throw e; } finally { transactionDepth--; }
   };
 
   function getSettings({ includeSecret = false } = {}) {
     const out = {};
     for (const row of db.prepare('SELECT key, value FROM settings').all()) {
-      if (row.key === 'adminPin' && !includeSecret) continue;
+      if (['adminPin', 'deviceSecret'].includes(row.key) && !includeSecret) continue;
       out[row.key] = JSON.parse(row.value);
     }
     return out;
@@ -103,10 +107,10 @@ function createApp({ dataDir = process.env.POS_DATA_DIR || path.join(ROOT, 'data
     return { ...order, items, totals };
   }
 
-  function ensureOpenOrder(table) {
+  function ensureOpenOrder(table, waiter = '') {
     let order = openOrderStmt.get(table.id);
     if (!order) {
-      const id = db.prepare('INSERT INTO orders(table_id, hall_name, table_name) VALUES (?, ?, ?)').run(table.id, table.hall_name, table.name).lastInsertRowid;
+      const id = db.prepare('INSERT INTO orders(table_id, hall_name, table_name, waiter) VALUES (?, ?, ?, ?)').run(table.id, table.hall_name, table.name, waiter).lastInsertRowid;
       order = db.prepare('SELECT * FROM orders WHERE id = ?').get(id);
     }
     db.prepare('UPDATE tables SET busy = 1 WHERE id = ?').run(table.id);
@@ -137,7 +141,7 @@ function createApp({ dataDir = process.env.POS_DATA_DIR || path.join(ROOT, 'data
   function floor() {
     const halls = db.prepare('SELECT * FROM halls ORDER BY sort_order, id').all();
     const tables = db.prepare(`
-      SELECT t.*, o.id AS order_id, o.bill_no, o.opened_at,
+      SELECT t.*, o.id AS order_id, o.bill_no, o.opened_at, o.revision, o.waiter,
         (SELECT COUNT(*) FROM order_items oi WHERE oi.order_id = o.id) AS item_count,
         (SELECT COALESCE(SUM(oi.price * oi.qty), 0) FROM order_items oi WHERE oi.order_id = o.id) AS amount
       FROM tables t
@@ -183,12 +187,15 @@ function createApp({ dataDir = process.env.POS_DATA_DIR || path.join(ROOT, 'data
   }
 
   // ---------- routes ----------
+  const mobile = createMobile({ db, tx, getSettings, putSetting, requireAdmin, orderView, getTable, openOrderStmt });
   const routes = [];
   const route = (method, pattern, handler) => {
     const keys = [];
     const re = new RegExp('^' + pattern.replace(/:(\w+)/g, (_, k) => { keys.push(k); return '([^/]+)'; }) + '$');
-    routes.push({ method, re, keys, handler });
+    routes.push({ method, re, keys, handler: mobile.wrap(method, pattern, handler) });
   };
+
+  mobile.register(route);
 
   // auth
   route('POST', '/api/login', ({ body }) => {
@@ -209,6 +216,7 @@ function createApp({ dataDir = process.env.POS_DATA_DIR || path.join(ROOT, 'data
     requireAdmin(req);
     const allowed = Object.keys(dbm.DEFAULT_SETTINGS);
     const s = { ...getSettings(), ...body };
+    validateKitchen(s);
     s.cgstPercent = num(s.cgstPercent, 'CGST %', { min: 0, max: 50 });
     s.sgstPercent = num(s.sgstPercent, 'SGST %', { min: 0, max: 50 });
     s.nextBillNumber = int(s.nextBillNumber, 'next bill number');
@@ -356,7 +364,7 @@ function createApp({ dataDir = process.env.POS_DATA_DIR || path.join(ROOT, 'data
     const table = getTable(int(params.id, 'id'));
     return { table, order: orderView(openOrderStmt.get(table.id)) };
   });
-  route('POST', '/api/tables/:id/items', ({ params, body }) => tx(() => {
+  route('POST', '/api/tables/:id/items', ({ req, params, body }) => tx(() => {
     const table = getTable(int(params.id, 'id'));
     const qty = num(body.qty ?? 1, 'quantity', { min: 0.01, max: 9999 });
     const item = body.itemId
@@ -364,7 +372,7 @@ function createApp({ dataDir = process.env.POS_DATA_DIR || path.join(ROOT, 'data
       : db.prepare('SELECT * FROM menu_items WHERE code = ?').get(str(body.code, 'Code', { required: true }));
     if (!item) throw new HttpError(404, 'Menu item not found');
     if (!item.available) throw new HttpError(400, `${item.name} is marked unavailable`);
-    const order = ensureOpenOrder(table);
+    const order = ensureOpenOrder(table, req.device?.name || '');
     const line = db.prepare('SELECT * FROM order_items WHERE order_id = ? AND item_id = ? AND price = ?').get(order.id, item.id, item.price);
     if (line) db.prepare('UPDATE order_items SET qty = qty + ? WHERE id = ?').run(qty, line.id);
     else db.prepare('INSERT INTO order_items(order_id, item_id, code, name, price, qty, category) VALUES (?, ?, ?, ?, ?, ?, ?)').run(order.id, item.id, item.code, item.name, item.price, qty, item.category || '');
@@ -399,7 +407,7 @@ function createApp({ dataDir = process.env.POS_DATA_DIR || path.join(ROOT, 'data
       db.prepare('UPDATE tables SET busy = 1 WHERE id = ?').run(table.id);
     } else {
       if (order && itemsStmt.all(order.id).length) throw new HttpError(409, 'Table has items. Settle the bill or cancel the order first.');
-      if (order) db.prepare('DELETE FROM orders WHERE id = ?').run(order.id);
+      if (order) db.prepare("UPDATE orders SET status='cancelled', closed_at=datetime('now','localtime') WHERE id=?").run(order.id);
       db.prepare('UPDATE tables SET busy = 0 WHERE id = ?').run(table.id);
     }
     return { ok: true };
@@ -416,7 +424,9 @@ function createApp({ dataDir = process.env.POS_DATA_DIR || path.join(ROOT, 'data
     const order = openOrderStmt.get(table.id);
     if (!order) throw new HttpError(400, 'No open order on this table');
     const mode = PAYMENT_MODES.includes(body.paymentMode) ? body.paymentMode : 'Cash';
-    const waiter = str(body.waiter, 'Waiter name', { max: 40 });
+    // Keep the original order taker's name, even if another device edits the order
+    // or the registered device is renamed before settlement.
+    const waiter = order.waiter || str(body.waiter, 'Waiter name', { max: 50 });
     snapshotTotals(order, "status='paid', closed_at=datetime('now','localtime')");
     db.prepare('UPDATE orders SET payment_mode = ?, waiter = ? WHERE id = ?').run(mode, waiter, order.id);
     db.prepare('UPDATE tables SET busy = 0 WHERE id = ?').run(table.id);
@@ -577,6 +587,7 @@ function createApp({ dataDir = process.env.POS_DATA_DIR || path.join(ROOT, 'data
     const url = new URL(req.url, 'http://localhost');
     if (!url.pathname.startsWith('/api/')) return serveStatic(req, res, url.pathname);
     try {
+      mobile.authorize(req, url.pathname);
       for (const r of routes) {
         if (r.method !== req.method) continue;
         const m = url.pathname.match(r.re);
@@ -595,9 +606,9 @@ function createApp({ dataDir = process.env.POS_DATA_DIR || path.join(ROOT, 'data
 
   const backupTimer = setInterval(dailyAutoBackup, 60 * 60 * 1000);
   backupTimer.unref();
-  server.on('close', () => { clearInterval(backupTimer); try { db.close(); } catch {} });
+  server.on('close', () => { mobile.stop(); clearInterval(backupTimer); try { db.close(); } catch {} });
 
-  return { server, db, dailyAutoBackup, backupNow };
+  return { server, db, dailyAutoBackup, backupNow, drainKitchen: mobile.drain };
 }
 
 if (require.main === module) {

@@ -88,3 +88,16 @@ window.addEventListener('hashchange', route);
   setInterval(checkClosing, 60000);
   route();
 })();
+
+// Keep a stalled kitchen queue visible to staff on the billing screen.
+async function checkKitchen() {
+  const el = document.getElementById('kitchenReminder');
+  try {
+    const r = await api('GET', '/api/kot/health');
+    el.textContent = r.failed ? `Kitchen: ${r.failed} failed ticket(s)` : '';
+    el.classList.toggle('hidden', !r.failed);
+  } catch { el.classList.add('hidden'); }
+}
+document.getElementById('kitchenReminder').onclick = () => sessionStorage.setItem('cfgTab', 'kitchen');
+checkKitchen();
+setInterval(checkKitchen, 5000);

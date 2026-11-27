@@ -1,0 +1,37 @@
+{
+  "expo": {
+    "name": "Restaurant Orders",
+    "slug": "restaurant-orders",
+    "version": "1.0.0",
+    "platforms": [
+      "android"
+    ],
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "android": {
+      "package": "com.rolexpos.orders",
+      "versionCode": 1,
+      "permissions": [
+        "INTERNET",
+        "ACCESS_NETWORK_STATE"
+      ]
+    },
+    "plugins": [
+      "expo-secure-store",
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "usesCleartextTraffic": true
+          }
+        }
+      ]
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "54c1e5e4-67d6-41e1-9918-66b694c0376d"
+      }
+    },
+    "owner": "eddierock1994"
+  }
+}

@@ -30,7 +30,7 @@ export function receiptHtml(order, s, { duplicate = false } = {}) {
     ${duplicate ? '<div class="c b">DUPLICATE</div>' : ''}
     <hr>
     <table><tr><td>Bill: <b>${esc(order.bill_no || '-')}</b></td><td class="r">${fmtDate(order.closed_at || order.billed_at)}</td></tr>
-    <tr><td>Table: <b>${esc(order.table_name)}</b></td><td class="r">${esc(order.hall_name)}</td></tr>
+    <tr><td>Table: <b>${esc(order.table_name)}</b></td><td class="r">Hall: ${esc(order.hall_name)}</td></tr>
     ${order.waiter ? `<tr><td colspan="2">Waiter: <b>${esc(order.waiter)}</b></td></tr>` : ''}</table>
     <hr>
     <table>

@@ -1,6 +1,7 @@
 // Admin configuration: menu, halls & table layout, restaurant/tax settings, printer, security & backups.
 import { api, state, esc, money, h, toast, toastErr, modal, confirmBox, loadSettings, loadMenu, downloadFile, toCsv, parseCsv } from './api.js';
 import { renderFloor } from './floor.js';
+import { devicesTab, kitchenTab, activityTab } from './operations.js';
 import { printTest } from './print.js';
 
 const TABS = [
@@ -8,7 +9,10 @@ const TABS = [
   ['halls', 'Halls & layout'],
   ['settings', 'Restaurant & tax'],
   ['sessions', 'Sessions & closing'],
-  ['printer', 'Printer'],
+  ['printer', 'Bill printer'],
+  ['kitchen', 'Kitchen printer & queue'],
+  ['devices', 'Mobile devices'],
+  ['activity', 'Order activity'],
   ['security', 'Security & backup'],
 ];
 
@@ -24,7 +28,7 @@ export function mountConfig(root) {
     sessionStorage.setItem('cfgTab', k);
     root.querySelectorAll('[data-t]').forEach((b) => b.classList.toggle('active', b.dataset.t === k));
     body.innerHTML = '';
-    cleanup = ({ menu: menuTab, halls: hallsTab, settings: settingsTab, sessions: sessionsTab, printer: printerTab, security: securityTab })[k](body) || null;
+    cleanup = ({ menu: menuTab, halls: hallsTab, settings: settingsTab, sessions: sessionsTab, printer: printerTab, security: securityTab, devices: devicesTab, kitchen: kitchenTab, activity: activityTab })[k](body) || null;
   };
   root.querySelectorAll('[data-t]').forEach((b) => (b.onclick = () => show(b.dataset.t)));
   show(active);

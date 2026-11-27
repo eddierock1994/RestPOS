@@ -18,3 +18,16 @@ node_modules/
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# Expo Android builds and local credentials
+android-app/.expo/
+android-app/dist/
+android-app/android/
+android-app/credentials.json
+*.jks
+*.keystore
+*.apk
+*.aab
+
+# Local UI review screenshots and gallery
+/artifacts/mobile-review/

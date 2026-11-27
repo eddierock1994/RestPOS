@@ -68,8 +68,9 @@ function buildReceipt(bill, settings) {
   if (bill.title) { p.bold(true).line(bill.title).bold(false); }
   p.align('left').rule();
   p.pair(`Bill: ${bill.bill_no || '-'}`, formatDate(bill.closed_at || bill.billed_at || new Date()));
-  p.pair(`Table: ${bill.table_name}`, bill.hall_name || '');
-  if (bill.waiter) p.line(`Waiter: ${bill.waiter}`);
+  p.line(`Table: ${bill.table_name}`);
+  if (bill.hall_name) wrap(`Hall: ${bill.hall_name}`, W).forEach((line) => p.line(line));
+  if (bill.waiter) wrap(`Waiter: ${bill.waiter}`, W).forEach((line) => p.line(line));
   p.rule();
   p.bold(true).line(padR('Item', cols.name) + padL('Qty', cols.qty) + padL('Rate', cols.rate) + padL('Amount', cols.amt)).bold(false);
   p.rule();

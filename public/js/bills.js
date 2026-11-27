@@ -1,3 +1,4 @@
+import { showActivity } from './operations.js';
 // Past orders: bills for any day/week/month, GST totals, payment modes, search & category filter, reprint.
 import { api, esc, money, cur, qtyFmt, toastErr, modal, downloadFile, toCsv, periodBar } from './api.js';
 import { printOrder } from './print.js';
@@ -94,7 +95,8 @@ export function mountBills(root) {
           ${b.totals.roundOff ? `<div class="line"><span>Round off</span><span>${money(b.totals.roundOff)}</span></div>` : ''}
           <div class="line grand"><span>Total</span><span>${esc(cur(b.totals.total))}</span></div>
         </div>
-        <div class="actions">${b.status === 'paid' ? '<button class="btn" data-p>Reprint</button>' : ''}<button class="btn btn-primary" data-x>Close</button></div>`;
+        <div class="actions"><button class="btn" data-history>Order history</button>${b.status === 'paid' ? '<button class="btn" data-p>Reprint</button>' : ''}<button class="btn btn-primary" data-x>Close</button></div>`;
+      body.querySelector('[data-history]').onclick = () => showActivity(b.id);
       body.querySelector('[data-x]').onclick = () => close();
       const p = body.querySelector('[data-p]');
       if (p) p.onclick = () => printOrder(b, { duplicate: true });

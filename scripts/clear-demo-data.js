@@ -37,8 +37,8 @@ async function confirm() {
   const before = { halls: count('halls'), tables: count('tables'), menu: count('menu_items'), orders: count('orders') };
   db.exec('BEGIN IMMEDIATE');
   try {
-    db.exec(`DELETE FROM closings; DELETE FROM order_items; DELETE FROM orders; DELETE FROM tables; DELETE FROM halls; DELETE FROM menu_items;
-      DELETE FROM sqlite_sequence WHERE name IN ('closings', 'order_items', 'orders', 'tables', 'halls', 'menu_items');`);
+    db.exec(`DELETE FROM device_requests; DELETE FROM kot_jobs; DELETE FROM order_activity; DELETE FROM closings; DELETE FROM order_items; DELETE FROM orders; DELETE FROM tables; DELETE FROM halls; DELETE FROM menu_items;
+      DELETE FROM sqlite_sequence WHERE name IN ('order_activity', 'kot_jobs', 'closings', 'order_items', 'orders', 'tables', 'halls', 'menu_items');`);
     db.prepare("UPDATE settings SET value = '1' WHERE key = 'nextBillNumber'").run();
     db.exec('COMMIT');
   } catch (e) {

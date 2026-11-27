@@ -310,3 +310,11 @@ npm test           # API + billing tests (node:test, uses a temp database)
 * `public/js/*`: billing screen, configuration, reports, floor-plan renderer/editor, receipt HTML
 
 Possible next steps: kitchen order tickets (KOT), splitting bills, item-level notes, waiter assignment, and a GST HSN/SAC summary.
+
+## Android order-taking devices and kitchen printing
+
+The Expo Android source is in [`android-app/`](android-app/README.md). It supports named devices registered with a shared phrase, token authentication, server-backed halls/tables/menu, audited open-order editing and explicit **Send to kitchen**.
+
+The PC now has separate **Bill printer** and **Kitchen printer & queue** configuration, **Mobile devices** registration/revocation, and **Order activity** history. Kitchen printing uses a Wi-Fi ESC/POS TCP printer, independently of the existing USB bill printer. Failed tickets are persisted and shown in the queue; reprints require a kitchen check. Paid orders remain closed to editing.
+
+Start with the [Android setup and signed APK build instructions](android-app/README.md). The server still has zero npm dependencies; install mobile dependencies inside `android-app` only. Expo account linking and a signed cloud build must be completed using your EAS account.

@@ -19,6 +19,11 @@ const DEFAULT_SETTINGS = {
   billPrefix: 'B',
   nextBillNumber: 1,
   billFooter: 'Thank you! Visit again.',
+  kotEnabled: false,
+  kotPrinterIp: '',
+  kotPrinterPort: 9100,
+  kotPaperWidth: 80,
+  kotAutoCut: true,
   printerMode: 'browser', // browser | windows | network
   printerName: '',
   printerIp: '',
@@ -123,6 +128,44 @@ CREATE TABLE IF NOT EXISTS closings (
   details       TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS idx_closings_date ON closings(business_date);
+CREATE TABLE IF NOT EXISTS devices (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  token_hash TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  last_seen TEXT,
+  revoked_at TEXT
+);
+CREATE TABLE IF NOT EXISTS order_activity (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  order_id INTEGER,
+  device_id INTEGER,
+  actor TEXT NOT NULL,
+  action TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  before_json TEXT NOT NULL,
+  after_json TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_activity_order ON order_activity(order_id, id);
+CREATE TABLE IF NOT EXISTS kot_jobs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  order_id INTEGER NOT NULL,
+  ticket TEXT NOT NULL,
+  snapshot TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  error TEXT NOT NULL DEFAULT '',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  sent_at TEXT
+);
+CREATE TABLE IF NOT EXISTS device_requests (
+  device_id INTEGER NOT NULL,
+  request_id TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  response TEXT NOT NULL,
+  PRIMARY KEY(device_id, request_id)
+);
 `;
 
 function hashPin(pin, salt = crypto.randomBytes(16).toString('hex')) {
@@ -153,6 +196,7 @@ function migrate(db) {
     db.exec("UPDATE orders SET closing_id = 0 WHERE status IN ('paid','cancelled')");
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_orders_closing ON orders(closing_id)');
+  if (!orderCols.includes('revision')) db.exec('ALTER TABLE orders ADD COLUMN revision INTEGER NOT NULL DEFAULT 0');
   if (!orderCols.includes('waiter')) db.exec("ALTER TABLE orders ADD COLUMN waiter TEXT NOT NULL DEFAULT ''");
 }
 
