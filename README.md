@@ -147,8 +147,11 @@ Tip: use **Export CSV** to get a template. Edit it in Excel and import it again.
 **Past orders** (admin): choose *Today, Yesterday, This week, Last week, This month, Last month, This FY*, or any dates. Every bill is listed with its items, GST, payment mode, and waiter. You can search by bill number, table, item, or waiter, filter by category, view or reprint a bill, and export to CSV for GST filing.
 
 **Dashboard** (admin) uses the same period picker. It shows:
+
 * Net collected, bills, average bill, items sold, discounts, GST, and cancelled orders. ▲▼ shows the change compared with the previous period of the same length.
 * Charts: sales by hour, day, or month; payment modes; **category split**; busy hours; day of week; halls; and top items.
+
+Use **Print report** at the top of the dashboard to print the current period's KPIs, charts and tables as an A4 landscape report. Expanded categories and the selected top-items category match the screen. Open the POS in a regular browser to choose an A4 printer or Save as PDF; the kiosk launcher may print silently to the default receipt printer.
 
 **Tracking juices (or any outside counter)**
 1. Put all juice items in one menu category, for example `Juices`.
@@ -236,6 +239,20 @@ To move or archive your data, you only need that file or any backup file.
 * **Restore:** double-click `restore.bat`, choose a backup, and type `YES`. The current database is saved as `backups\pos-before-restore-*.db` before it's replaced.
 * **Moving to a new PC:** copy the whole folder, including `data\`, then run `setup.bat`.
 * **Forgot the PIN:** run `reset-pin.bat`. The PIN becomes 1234.
+
+### Backing up an earlier version before upgrading
+
+Run the backup from the **old installation folder**, before replacing any code:
+
+* Windows: double-click `backup.bat`, or run `backup.bat E:\POS-Backups` to also copy it to a USB drive.
+* Mac/Linux: run `npm run backup` in that old folder. To also copy to another location, use `node --disable-warning=ExperimentalWarning scripts/backup.js "/path/to/backup-folder"`.
+* Alternatively, use the old POS's **Configuration → Security & backup → Back up now**.
+
+The resulting `backups/pos-…-manual.db` (or the backup created by the UI) is a consistent, standalone SQLite snapshot and can be created while the old POS runs. Copy it to a separate drive or folder. It includes the menu, halls, tables, settings, PIN and recorded orders/bills present in that version.
+
+If that version has no backup feature, stop the **server process** first (closing the browser alone is insufficient), then copy the entire `data/` folder, including any `pos.db-wal` and `pos.db-shm` files. Copying only `pos.db` while the server runs can miss recent transactions. Use the configured `POS_DATA_DIR` instead if the installation overrides the default data location.
+
+For an in-place upgrade, preserve the existing `data/` folder and copy only updated code. The new server upgrades the SQLite schema when it starts. To use a standalone old backup in a separate new installation, stop its server, preserve its current data folder first, then copy the backup into a fresh `data/` folder as `pos.db` and start the new server. On Windows, `restore.bat -File "E:\POS-Backups\your-backup.db"` handles stopping/restoring the normal installation. Restoring replaces the current database; it does not merge old and new sales. Preserve the original backup before migration so the old version can still be recovered.
 
 ---
 

@@ -148,9 +148,6 @@ function createMobile({ db, tx, getSettings, putSetting, requireAdmin, orderView
       const before = order ? snapshot(order.id) : null;
       const reason = String(body.reason || '').trim();
       if (reason.length > 300) throw fail(400, 'Reason is too long');
-      const line = pattern === '/api/order-items/:id' && before?.items.find((i) => String(i.id) === params.id);
-      const reducing = line && (method === 'DELETE' || Number(body.qty) < line.qty);
-      if (req.device && reducing && !reason) throw fail(400, 'Enter a reason for reducing or removing an item');
       const result = handler(ctx);
       const id = order?.id || result?.id;
       if (id && snapshot(id)) {

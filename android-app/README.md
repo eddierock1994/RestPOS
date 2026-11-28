@@ -53,7 +53,8 @@ Download the APK from the EAS build result, transfer it to the phones, allow ins
 
 - Registration fields are ServerIP, Port, Waiter Name and passphrase. Passphrase settings remain on the PC under Configuration → Mobile devices.
 - Adding/changing an item saves it immediately to the PC and records the before/after state with server time and device identity.
-- Reducing or removing an item requires a reason. Quantity zero removes an item. Only open orders can change; paid/cancelled orders are rejected by the server.
+- Tap Add on the right of a menu item to add one immediately. Tap the item name to choose a quantity with the −/+ buttons or direct entry.
+- Tap Remove on an open order's item to delete it immediately without a reason. Quantity zero also removes an item; reasons in the edit dialog are optional. Every change still records its device, timestamp and before/after values. Only open orders can change; paid/cancelled orders are rejected by the server. Changes to previously queued kitchen items remain pending corrections until Send to kitchen is pressed.
 - **Send to kitchen** captures additions and cancellations since the last queued KOT. Unsent changes are shown before sending. A second send without changes creates no extra ticket.
 - The PC must send pending kitchen changes before settlement while kitchen printing is enabled. Moving a previously sent order on the PC queues a location-change ticket (including any pending changes). Cancelling an entire order on the PC automatically queues a correction for previously sent items. Clearing an empty order preserves its audit history and queues any remaining correction.
 - Conflicting edits are rejected. Refresh, review the current order and retry the intended change. Item dialogs retain the order revision from when they opened.

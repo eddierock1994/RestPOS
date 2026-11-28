@@ -152,15 +152,7 @@ export function mountBilling(root) {
       const input = tr.querySelector('input');
       const setQty = async (q) => {
         const expected = { orderId: o.id, revision: o.revision };
-        let reason = '';
-        if (q < items.find((i) => String(i.id) === id).qty) {
-          reason = await modal('Reason for reducing / removing item', (body, close) => {
-            body.innerHTML = '<form><label class="field">Reason<input required maxlength="300"></label><button class="btn">Save change</button></form>';
-            body.querySelector('form').onsubmit = (e) => { e.preventDefault(); close(body.querySelector('input').value.trim()); };
-          });
-          if (!reason) return;
-        }
-        try { afterChange(await api('PATCH', `/api/order-items/${id}`, { qty: Math.max(0, q), reason, ...expected })); }
+        try { afterChange(await api('PATCH', `/api/order-items/${id}`, { qty: Math.max(0, q), ...expected })); }
         catch (e) { toastErr(e); await loadOrder(); }
       };
       tr.querySelectorAll('[data-q]').forEach((b) => (b.onclick = () => setQty(Number(input.value) + Number(b.dataset.q))));

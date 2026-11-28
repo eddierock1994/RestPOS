@@ -2,13 +2,15 @@
 import { api, state, esc, money, cur, qtyFmt, toastErr, periodBar, downloadFile, toCsv } from './api.js';
 import { barChart, donutChart, hBars, PALETTE } from './charts.js';
 import { printHtml } from './print.js';
+import { dashboardReportHtml } from './dashboard-report.js';
 
 const DOW = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
 export function mountDashboard(root) {
-  let data = null, alive = true;
+  let data = null, alive = true, requestNumber = 0;
   const open = new Set(JSON.parse(sessionStorage.getItem('dashOpenCats') || '[]'));
   root.innerHTML = `<div class="dash">
+    <div class="dash-tools row"><h2 style="margin:0">Dashboard</h2><span class="spacer"></span><span class="muted">A4 report · use a regular browser to choose a printer or Save as PDF</span><button class="btn btn-primary" data-dashboard-print disabled>Print report</button></div>
     <div class="panel dash-period"></div>
     <div class="kpis"></div>
     <div class="dash-grid">
@@ -28,12 +30,22 @@ export function mountDashboard(root) {
   const $ = (s) => root.querySelector(s);
 
   periodBar($('.dash-period'), async (from, to) => {
+    const request = ++requestNumber;
+    data = null;
+    $('[data-dashboard-print]').disabled = true;
     try {
       const d = await api('GET', `/api/analytics?from=${from}&to=${to}`);
-      if (!alive) return;
+      if (!alive || request !== requestNumber) return;
       data = d; render();
-    } catch (e) { if (alive) toastErr(e); }
+      $('[data-dashboard-print]').disabled = false;
+    } catch (e) { if (alive && request === requestNumber) toastErr(e); }
   });
+
+  $('[data-dashboard-print]').onclick = async () => {
+    if (!data) return;
+    try { await printHtml(dashboardReportHtml($('.dash'), data, state.settings, topCat)); }
+    catch (e) { toastErr(e); }
+  };
 
   function kpi(label, value, curV, prevV, { invert = false } = {}) {
     let delta = '';
@@ -115,6 +127,7 @@ export function mountDashboard(root) {
       ${items.map((i) => `<tr><td>${esc(i.name)}<div class="muted" style="font-size:12px">${esc(i.code)}${topCat ? '' : ` · ${esc(i.category)}`}</div></td><td class="num">${qtyFmt(i.qty)}</td><td class="num">${money(i.gross)}</td></tr>`).join('')}
       </tbody></table>` : '<div class="chart-empty">No data</div>');
     $('.top').querySelectorAll('[data-tc]').forEach((b) => (b.onclick = () => {
+      if (!data) return;
       topCat = b.dataset.tc;
       sessionStorage.setItem('dashTopCat', topCat);
       renderTop();
@@ -135,6 +148,7 @@ export function mountDashboard(root) {
       </tbody><tfoot><tr><th>Total</th><th class="num">${qtyFmt(cats.reduce((a, c) => a + c.qty, 0))}</th><th></th>
         <th class="num">${money(cats.reduce((a, c) => a + c.gross, 0))}</th><th class="num">${money(totalNet)}</th><th class="num">100%</th></tr></tfoot></table>` : '';
     root.querySelectorAll('.cat-row').forEach((tr) => (tr.onclick = () => {
+      if (!data) return;
       const c = tr.dataset.cat;
       if (open.has(c)) open.delete(c); else open.add(c);
       sessionStorage.setItem('dashOpenCats', JSON.stringify([...open]));

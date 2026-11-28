@@ -62,7 +62,6 @@ test('mobile mutations are idempotent, conflict checked, audited and immutable a
   assert.equal((await mutate('POST', url, body)).status, 409);
   let o = first.data;
   const lineUrl = `/api/order-items/${o.items[0].id}`;
-  assert.equal((await mutate('PATCH', lineUrl, { qty: 1, orderId: o.id, revision: o.revision })).status, 400);
   const reduced = await mutate('PATCH', lineUrl, { qty: 1, orderId: o.id, revision: o.revision, reason: 'Guest changed mind' });
   assert.equal(reduced.status, 200); o = reduced.data;
   const stale = await mutate('PATCH', lineUrl, { qty: 3, orderId: o.id, revision: 1 });
@@ -272,4 +271,40 @@ test('PC-started orders retain manual waiter entry when no mobile waiter was ass
   assert.equal(o.waiter, '');
   const paid = await call('POST', `/api/tables/${tableId}/settle`, { paymentMode: 'Cash', waiter: 'Manual waiter' });
   assert.equal(paid.data.waiter, 'Manual waiter');
+});
+
+test('reason-free item changes remain audited and only sent items require kitchen corrections', async (t) => {
+  const { app, call, admin, mutate, tableId } = await setup(t);
+  await call('PUT', '/api/settings', { kotEnabled: true, kotPrinterIp: '127.0.0.1' }, admin);
+  let o = (await mutate('POST', `/api/tables/${tableId}/items`, { code: '101', qty: 2, orderId: null, revision: 0 })).data;
+  const removedId = o.items[0].id;
+  o = (await mutate('PATCH', `/api/order-items/${removedId}`, { qty: 1, orderId: o.id, revision: o.revision })).data;
+  assert.equal(o.items[0].qty, 1);
+  const removeBody = { orderId: o.id, revision: o.revision };
+  const removed = await mutate('DELETE', `/api/order-items/${removedId}`, removeBody, 'delete-without-reason');
+  assert.equal(removed.status, 200); o = removed.data;
+  assert.deepEqual(o.items, []);
+  assert.deepEqual((await mutate('DELETE', `/api/order-items/${removedId}`, removeBody, 'delete-without-reason')).data, removed.data);
+  let kitchen = (await call('GET', `/api/tables/${tableId}/kot`)).data;
+  assert.deepEqual(kitchen.changes, []);
+  assert.deepEqual(kitchen.jobs, []);
+  const activity = (await call('GET', `/api/activity?orderId=${o.id}`, undefined, admin)).data;
+  assert.equal(activity[0].action, 'Item removed');
+  assert.equal(activity[0].actor, 'Phone 1');
+  assert.equal(activity[0].reason, '');
+  assert.equal(activity[0].before.items[0].qty, 1);
+  assert.deepEqual(activity[0].after.items, []);
+  // A PC removal is also immediate and audited without an explanation.
+  o = (await call('POST', `/api/tables/${tableId}/items`, { code: '101', qty: 2 })).data;
+  o = (await call('PATCH', `/api/order-items/${o.items[0].id}`, { qty: 0 })).data;
+  assert.deepEqual(o.items, []);
+  assert.equal(app.db.prepare('SELECT actor FROM order_activity ORDER BY id DESC LIMIT 1').get().actor, 'POS PC');
+  // Items already queued for the kitchen still generate cancellation deltas.
+  o = (await mutate('POST', `/api/tables/${tableId}/items`, { code: '101', qty: 2, orderId: o.id, revision: o.revision })).data;
+  o = (await mutate('POST', `/api/tables/${tableId}/kot`, { orderId: o.id, revision: o.revision })).data.order;
+  o = (await mutate('PATCH', `/api/order-items/${o.items[0].id}`, { qty: 0, orderId: o.id, revision: o.revision })).data;
+  kitchen = (await call('GET', `/api/tables/${tableId}/kot`)).data;
+  assert.equal(kitchen.changes[0].delta, -2);
+  assert.equal((await mutate('POST', `/api/tables/${tableId}/kot`, { orderId: o.id, revision: o.revision })).status, 200);
+  assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM kot_jobs WHERE order_id=?').get(o.id).n, 2);
 });

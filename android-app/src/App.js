@@ -110,7 +110,6 @@ export default function App() {
   function saveEdit() {
     const n = Number(qty);
     if (!Number.isFinite(n) || n < (editing.isNew ? 0.01 : 0) || n > 9999) return Alert.alert('Quantity', 'Enter a valid quantity up to 9999.');
-    if (!editing.isNew && n < editing.qty && !reason.trim()) return Alert.alert('Reason required', 'Explain why you are reducing or cancelling this item.');
     mutate(editing.isNew ? 'POST' : 'PATCH', editing.isNew ? `/api/tables/${tableId}/items` : `/api/order-items/${editing.id}`,
       editing.isNew ? { itemId: editing.id, qty: n } : { qty: n, reason: reason.trim() }, editing.expected);
   }
@@ -168,7 +167,7 @@ export default function App() {
         <Text style={styles.heading}>{table?.hall_name} / {table?.name}</Text>
         <Text style={styles.muted}>{order ? `Order #${order.id} · revision ${order.revision}` : 'No open order'}</Text>
         {!!order?.waiter && <Text style={styles.muted}>Waiter: {order.waiter}</Text>}
-        {(order?.items || []).map((i) => <View style={styles.card} key={i.id}><View style={styles.row}><View style={{ flex: 1 }}><Text style={styles.itemName}>{i.name}</Text><Text>{i.code} · {i.qty} × {money(i.price)}</Text></View><Button title="Edit" secondary disabled={disabled} onPress={() => edit(i)} /></View></View>)}
+        {(order?.items || []).map((i) => <View style={styles.card} key={i.id}><View style={styles.row}><View style={{ flex: 1, minWidth: 0 }}><Text style={styles.itemName}>{i.name}</Text><Text>{i.code} · {i.qty} × {money(i.price)}</Text></View><View><Button title="Edit" secondary disabled={disabled} onPress={() => edit(i)} /><Button title="Remove" danger disabled={disabled} onPress={() => mutate('DELETE', `/api/order-items/${i.id}`)} /></View></View></View>)}
         {order && <Text style={styles.heading}>Total {money(order.totals.total)}</Text>}
         {(kitchen?.changes || []).map((c) => <Text key={c.id} style={styles.muted}>{c.delta > 0 ? 'ADD' : 'CANCEL'} {Math.abs(c.delta)} × {c.name}</Text>)}
         <Button title={`Send to kitchen (${kitchen?.changes.length || 0} changes)`} disabled={disabled || !order || !kitchen?.changes.length || !bootstrap?.settings.kotEnabled} onPress={() => mutate('POST', `/api/tables/${tableId}/kot`)} />
@@ -177,7 +176,12 @@ export default function App() {
         <Text style={styles.heading}>Add items</Text>
         <TextInput accessibilityLabel="Search menu" style={styles.input} placeholder="Search code or name" value={search} onChangeText={setSearch} />
         <ScrollView horizontal contentContainerStyle={styles.row}><Button title="All" secondary={!!category} onPress={() => setCategory('')} />{categories.map((c) => <Button key={c} title={c} secondary={category !== c} onPress={() => setCategory(c)} />)}</ScrollView>
-        {menu.map((m) => <Pressable key={m.id} disabled={disabled} onPress={() => edit(m, true)} style={styles.card}><Text style={styles.itemName}>{m.name}</Text><Text>{m.code} · {m.category} · {money(m.price)} · {m.is_veg ? 'Veg' : 'Non-veg'}</Text></Pressable>)}
+        {menu.map((m) => <View key={m.id} style={[styles.card, styles.menuRow]}>
+          <Pressable accessibilityRole="button" accessibilityLabel={`Set quantity for ${m.name}`} disabled={disabled} onPress={() => edit(m, true)} style={{ flex: 1, minWidth: 0 }}>
+            <Text style={styles.itemName}>{m.name}</Text><Text>{m.code} · {m.category} · {money(m.price)} · {m.is_veg ? 'Veg' : 'Non-veg'}</Text>
+          </Pressable>
+          <Button title="Add" disabled={disabled} onPress={() => mutate('POST', `/api/tables/${tableId}/items`, { itemId: m.id, qty: 1 })} />
+        </View>)}
       </ScrollView>}
     </>}
     <Modal visible={connectionSettings} transparent animationType="slide" onRequestClose={() => !busy && setConnectionSettings(false)}>
@@ -205,7 +209,7 @@ export default function App() {
             <Text style={styles.quantitySymbol}>+</Text>
           </Pressable>
         </View>
-        {!editing?.isNew && <TextInput accessibilityLabel="Reason for change" style={styles.input} placeholder="Reason for reduction / cancellation" value={reason} onChangeText={setReason} maxLength={300} editable={!busy && !pending} />}
+        {!editing?.isNew && <TextInput accessibilityLabel="Reason for change (optional)" style={styles.input} placeholder="Reason for change (optional)" placeholderTextColor="#56675d" value={reason} onChangeText={setReason} maxLength={300} editable={!busy && !pending} />}
         <Button title="Save to server" disabled={disabled} onPress={saveEdit} /><Button title="Close" secondary disabled={busy} onPress={() => setEditing(null)} />
       </View></View>
     </Modal>
@@ -228,5 +232,6 @@ const styles = StyleSheet.create({
   error: { color: '#9a2525', backgroundColor: '#ffeded', padding: 10 }, notice: { backgroundColor: '#fff0ca', padding: 12 },
   table: { flex: 1, margin: 6, padding: 16, borderRadius: 12, backgroundColor: '#dceee0', minHeight: 120, maxWidth: '49%' },
   card: { backgroundColor: '#fff', padding: 13, borderRadius: 8, marginVertical: 5 }, itemName: { fontSize: 17, fontWeight: '600' },
+  menuRow: { flexDirection: 'row', alignItems: 'center', gap: 12 },
   backdrop: { flex: 1, justifyContent: 'center', backgroundColor: '#0008', padding: 20 }, dialog: { backgroundColor: '#f3f6f3', borderRadius: 14, padding: 20 },
 });
