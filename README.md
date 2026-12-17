@@ -335,3 +335,17 @@ The Expo Android source is in [`android-app/`](android-app/README.md). It suppor
 The PC now has separate **Bill printer** and **Kitchen printer & queue** configuration, **Mobile devices** registration/revocation, and **Order activity** history. Kitchen printing uses a Wi-Fi ESC/POS TCP printer, independently of the existing USB bill printer. Failed tickets are persisted and shown in the queue; reprints require a kitchen check. Paid orders remain closed to editing.
 
 Start with the [Android setup and signed APK build instructions](android-app/README.md). The server still has zero npm dependencies; install mobile dependencies inside `android-app` only. Expo account linking and a signed cloud build must be completed using your EAS account.
+
+
+### Recovering a kitchen printer timeout
+
+Open **Configuration → Kitchen printer & queue**. The panel identifies the blocking ticket and queued count. Failures before sending any bytes retry automatically every 2–30 seconds. Failures after data may have been sent require a kitchen check to avoid duplicate food preparation.
+
+* **Already printed — confirm paper output** (green): confirm the ticket physically printed, then continue the queue without another copy.
+* **Reprint after kitchen check** (blue): retry the ticket after checking whether it printed.
+* **Cancel print job** (red): cancel that operation and its later queued corrections for the same order, allowing other orders to continue.
+* **Cancel all waiting print jobs** (red): stop the active operation and clear all pending, retrying and blocked print jobs.
+
+Cancelling printing retains the orders and audit log; it does not cancel a customer's order. Cancelled tickets do not print later unless an open order is explicitly sent to the kitchen again. Cancellation cannot recall bytes or paper already sent. After a clear, resend open orders that the kitchen still needs. Old failed jobs from before this update require one manual recovery action; their delivery state cannot safely be inferred.
+
+The connection/transmission timeout defaults to 15 seconds and is configurable up to 60 seconds. New error diagnostics distinguish connection failures from interrupted writes. Check the printer's current IP/port and reserve its address in the router; investigate Wi-Fi signal, power/sleep, paper/cover status and network-printing service if failures recur. A successful TCP send still does not prove paper output.

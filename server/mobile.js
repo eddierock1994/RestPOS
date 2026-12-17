@@ -23,7 +23,7 @@ function buildKot(ticket, settings, duplicate = false) {
 }
 
 function createMobile({ db, tx, getSettings, putSetting, requireAdmin, orderView, getTable, openOrderStmt }) {
-  let stopped = false, working = false;
+  let stopped = false, working = false, activePrint = null;
   // A crash after transmitting bytes is ambiguous: never blindly print it again.
   db.prepare("UPDATE kot_jobs SET status='uncertain', error='Server restarted during printing; check kitchen before retrying' WHERE status='printing'").run();
   const snapshot = (id) => {
@@ -63,7 +63,7 @@ function createMobile({ db, tx, getSettings, putSetting, requireAdmin, orderView
     if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(addr) && pathname !== '/api/login') requireAdmin(req);
   }
   function differences(order) {
-    const last = db.prepare('SELECT snapshot,ticket FROM kot_jobs WHERE order_id=? ORDER BY id DESC LIMIT 1').get(order.id);
+    const last = db.prepare("SELECT snapshot,ticket FROM kot_jobs WHERE order_id=? AND status<>'cancelled' ORDER BY id DESC LIMIT 1").get(order.id);
     const previous = last ? JSON.parse(last.snapshot) : [];
     const current = order.status === 'cancelled' ? [] : order.items;
     const changes = [];
@@ -93,30 +93,68 @@ function createMobile({ db, tx, getSettings, putSetting, requireAdmin, orderView
     if (working || stopped) return;
     working = true;
     try {
-      const job = db.prepare("SELECT * FROM kot_jobs WHERE status='pending' ORDER BY id LIMIT 1").get();
+      const job = db.prepare("SELECT * FROM kot_jobs WHERE status IN ('pending','retrying','failed','uncertain','printing') ORDER BY id LIMIT 1").get();
       if (!job) return;
+      if (!['pending', 'retrying'].includes(job.status) || job.next_attempt_at > Date.now()) return;
       const settings = getSettings();
       if (!settings.kotEnabled) return;
-      // Keep ticket order: resolve earlier failed/uncertain jobs before subsequent tickets.
-      if (db.prepare("SELECT 1 FROM kot_jobs WHERE id < ? AND status IN ('failed','uncertain','printing')").get(job.id)) return;
+      // Keep the oldest unresolved ticket first, including while it waits for a safe retry.
       db.prepare("UPDATE kot_jobs SET status='printing', attempts=attempts+1 WHERE id=?").run(job.id);
+      const controller = new AbortController();
+      activePrint = { id: job.id, controller };
       try {
-        await printer.print(buildKot(JSON.parse(job.ticket), settings, job.attempts > 0), { printerMode: 'network', printerIp: settings.kotPrinterIp,
-          printerPort: settings.kotPrinterPort, printCopies: 1 });
-        db.prepare("UPDATE kot_jobs SET status='sent', error='', sent_at=datetime('now','localtime') WHERE id=?").run(job.id);
+        await printer.print(buildKot(JSON.parse(job.ticket), settings, job.attempts > 0 && job.status !== 'retrying'), { printerMode: 'network', printerIp: settings.kotPrinterIp,
+          printerPort: settings.kotPrinterPort, networkTimeoutMs: settings.kotTimeoutSeconds * 1000, printCopies: 1 }, { signal: controller.signal });
+        if (stopped) return;
+        // Cancellation can interrupt an active write; never overwrite its terminal state.
+        const changed = db.prepare("UPDATE kot_jobs SET status='sent', error='', next_attempt_at=0, sent_at=datetime('now','localtime') WHERE id=? AND status='printing'").run(job.id).changes;
+        if (changed && job.attempts) record(job.order_id, {}, 'Kitchen printer recovered', '', null, { jobId: job.id, attempts: job.attempts + 1 });
       } catch (e) {
-        db.prepare("UPDATE kot_jobs SET status='failed', error=? WHERE id=?").run(e.message, job.id);
+        if (stopped || db.prepare('SELECT status FROM kot_jobs WHERE id=?').get(job.id)?.status !== 'printing') return;
+        const detail = { code: e.code || '', phase: e.phase || 'unknown', mayHavePrinted: e.mayHavePrinted !== false,
+          bytesWritten: e.bytesWritten || 0, printerIp: settings.kotPrinterIp, printerPort: settings.kotPrinterPort,
+          elapsedMs: e.elapsedMs || 0, at: new Date().toISOString() };
+        const safeRetry = e.mayHavePrinted === false && ['ETIMEDOUT', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'ECONNRESET', 'EAI_AGAIN'].includes(e.code);
+        const status = safeRetry ? 'retrying' : detail.mayHavePrinted ? 'uncertain' : 'failed';
+        const nextAttempt = safeRetry ? Date.now() + Math.min(30000, 2000 * 2 ** Math.min(job.attempts, 4)) : 0;
+        db.prepare('UPDATE kot_jobs SET status=?, error=?, next_attempt_at=?, error_details=? WHERE id=?').run(status, e.message, nextAttempt, JSON.stringify(detail), job.id);
+        // Persist the first diagnostic; repeated safe retries do not flood the activity view.
+        if (!job.attempts || status !== 'retrying') record(job.order_id, {}, 'Kitchen printer error', e.message, null, { jobId: job.id, status, ...detail });
       }
-    } finally { working = false; }
+    } finally { activePrint = null; working = false; }
   }
   const timer = setInterval(() => drain().catch(console.error), 1000);
   timer.unref();
   const jobs = (orderId) => {
     // Never hide an older blocking failure behind the recent-ticket limit.
-    const where = orderId ? 'WHERE order_id=?' : "WHERE id IN (SELECT id FROM kot_jobs ORDER BY id DESC LIMIT 200) OR status IN ('failed','uncertain')";
-    return db.prepare(`SELECT id,order_id,status,error,attempts,created_at,sent_at,ticket FROM kot_jobs ${where} ORDER BY id DESC ${orderId ? 'LIMIT 200' : ''}`)
-      .all(...(orderId ? [orderId] : [])).map((j) => ({ ...j, ticket: JSON.parse(j.ticket) }));
+    const where = orderId ? 'WHERE order_id=?' : "WHERE id IN (SELECT id FROM kot_jobs ORDER BY id DESC LIMIT 200) OR status IN ('pending','retrying','failed','uncertain','printing')";
+    return db.prepare(`SELECT id,order_id,status,error,attempts,created_at,sent_at,next_attempt_at,error_details,ticket FROM kot_jobs ${where} ORDER BY id DESC ${orderId ? 'LIMIT 200' : ''}`)
+      .all(...(orderId ? [orderId] : [])).map((j) => ({ ...j, ticket: JSON.parse(j.ticket), error_details: JSON.parse(j.error_details) }));
   };
+
+  function queueHealth() {
+    const counts = db.prepare("SELECT SUM(status IN ('failed','uncertain')) AS failed, SUM(status IN ('pending','retrying','printing')) AS waiting FROM kot_jobs").get();
+    const head = db.prepare("SELECT id,status,error,next_attempt_at FROM kot_jobs WHERE status IN ('pending','retrying','failed','uncertain','printing') ORDER BY id LIMIT 1").get();
+    return { failed: counts.failed || 0, waiting: counts.waiting || 0, blocked: head && ['retrying','failed','uncertain'].includes(head.status) ? head : null };
+  }
+
+  function cancelPrints(req, body, id = null) {
+    return tx(() => {
+      if (body.confirmed !== true) throw fail(400, 'Confirm cancellation after checking the kitchen');
+      const target = id === null ? null : db.prepare('SELECT * FROM kot_jobs WHERE id=?').get(id);
+      if (id !== null && !target) throw fail(404, 'Ticket not found');
+      if (target && ['sent','cancelled'].includes(target.status)) throw fail(409, 'Ticket is already sent or cancelled');
+      // A later delta for this order depends on this ticket, so cancel those waiting deltas too.
+      const pending = db.prepare(`SELECT * FROM kot_jobs WHERE status IN ('pending','retrying','failed','uncertain','printing') ${target ? 'AND order_id=? AND id>=?' : ''} ORDER BY id`)
+        .all(...(target ? [target.order_id, target.id] : []));
+      for (const job of pending) {
+        db.prepare("UPDATE kot_jobs SET status='cancelled', next_attempt_at=0, error='Print job cancelled by admin; order retained' WHERE id=?").run(job.id);
+        record(job.order_id, req, 'Kitchen print cancelled', 'Order retained; resend to kitchen if needed', { jobId: job.id, status: job.status }, { jobId: job.id, status: 'cancelled' });
+      }
+      if (activePrint && pending.some((j) => j.id === activePrint.id)) activePrint.controller.abort();
+      return { ok: true, cancelled: pending.map((j) => j.id) };
+    });
+  }
 
   function wrap(method, pattern, handler) {
     const mutates = (method !== 'GET') && (/^\/api\/tables\/:id\/(items|order|busy|bill|settle|cancel|move|kot)$/.test(pattern) || pattern === '/api/order-items/:id');
@@ -228,16 +266,18 @@ function createMobile({ db, tx, getSettings, putSetting, requireAdmin, orderView
       return db.prepare(`SELECT * FROM order_activity WHERE id < ? ${id ? 'AND order_id=?' : ''} ORDER BY id DESC LIMIT 500`).all(cursor, ...(id ? [id] : []))
         .map(({ before_json, after_json, ...r }) => ({ ...r, before: JSON.parse(before_json), after: JSON.parse(after_json) }));
     });
-    route('GET', '/api/kot/health', () => db.prepare("SELECT COUNT(*) AS failed FROM kot_jobs WHERE status IN ('failed','uncertain')").get());
+    route('GET', '/api/kot/health', queueHealth);
     route('GET', '/api/kot/jobs', ({ req }) => { requireAdmin(req); return jobs(); });
+    route('POST', '/api/kot/cancel', ({ req, body }) => { requireAdmin(req); return cancelPrints(req, body); });
+    route('POST', '/api/kot/jobs/:id/cancel', ({ req, params, body }) => { requireAdmin(req); return cancelPrints(req, body, params.id); });
     route('POST', '/api/kot/jobs/:id/acknowledge', ({ req, params, body }) => {
       requireAdmin(req);
       return tx(() => {
         const job = db.prepare('SELECT * FROM kot_jobs WHERE id=?').get(params.id);
         if (!job) throw fail(404, 'Ticket not found');
-        if (!['failed', 'uncertain'].includes(job.status)) throw fail(409, 'Only failed or uncertain tickets need confirmation');
+        if (!['failed', 'uncertain', 'retrying'].includes(job.status)) throw fail(409, 'Only failed, retrying or uncertain tickets need confirmation');
         if (body.confirmed !== true) throw fail(400, 'Confirm the ticket physically printed in the kitchen');
-        db.prepare("UPDATE kot_jobs SET status='sent',error='',sent_at=datetime('now','localtime') WHERE id=?").run(job.id);
+        db.prepare("UPDATE kot_jobs SET status='sent',error='',next_attempt_at=0,sent_at=datetime('now','localtime') WHERE id=?").run(job.id);
         record(job.order_id, req, 'Kitchen print verified', 'Admin verified paper output in the kitchen', { status: job.status }, { jobId: job.id });
         return { ok: true };
       });
@@ -247,9 +287,9 @@ function createMobile({ db, tx, getSettings, putSetting, requireAdmin, orderView
       return tx(() => {
         const job = db.prepare('SELECT * FROM kot_jobs WHERE id=?').get(params.id);
         if (!job) throw fail(404, 'Ticket not found');
-        if (!['failed', 'uncertain', 'sent'].includes(job.status)) throw fail(409, 'Ticket is already pending or printing');
+        if (!['failed', 'uncertain', 'retrying', 'sent'].includes(job.status)) throw fail(409, 'Ticket is already pending, printing or cancelled');
         if (body.confirmed !== true) throw fail(400, 'Confirm that the kitchen has been checked before reprinting');
-        db.prepare("UPDATE kot_jobs SET status='pending',error='' WHERE id=?").run(job.id);
+        db.prepare("UPDATE kot_jobs SET status='pending',error='',next_attempt_at=0 WHERE id=?").run(job.id);
         record(job.order_id, req, 'Kitchen ticket reprint', 'Kitchen checked before reprint', { status: job.status }, { jobId: job.id });
         return { ok: true };
       });
@@ -258,11 +298,11 @@ function createMobile({ db, tx, getSettings, putSetting, requireAdmin, orderView
       requireAdmin(req);
       const settings = getSettings();
       await printer.print(buildKot({ id: 'TEST', restaurant: settings.restaurantName, hall: 'TEST', table: 'TEST', orderId: 'TEST', actor: 'POS PC', at: new Date().toLocaleString(), changes: [{ name: 'TEST ONLY - DO NOT PREPARE', code: '-', delta: 1 }] }, settings),
-        { printerMode: 'network', printerIp: settings.kotPrinterIp, printerPort: settings.kotPrinterPort, printCopies: 1 });
+        { printerMode: 'network', printerIp: settings.kotPrinterIp, printerPort: settings.kotPrinterPort, networkTimeoutMs: settings.kotTimeoutSeconds * 1000, printCopies: 1 });
       return { ok: true };
     });
   }
-  return { authorize, wrap, register, stop: () => { stopped = true; clearInterval(timer); }, drain };
+  return { authorize, wrap, register, stop: () => { stopped = true; clearInterval(timer); activePrint?.controller.abort(); }, drain };
 }
 
 function validateKitchen(s) {
@@ -271,6 +311,8 @@ function validateKitchen(s) {
   s.kotPaperWidth = Number(s.kotPaperWidth) === 58 ? 58 : 80;
   s.kotPrinterIp = String(s.kotPrinterIp || '').trim();
   s.kotPrinterPort = Number(s.kotPrinterPort);
+  s.kotTimeoutSeconds = Number(s.kotTimeoutSeconds);
+  if (!Number.isInteger(s.kotTimeoutSeconds) || s.kotTimeoutSeconds < 1 || s.kotTimeoutSeconds > 60) throw fail(400, 'Kitchen printer timeout must be 1–60 seconds');
   if (!Number.isInteger(s.kotPrinterPort) || s.kotPrinterPort < 1 || s.kotPrinterPort > 65535) throw fail(400, 'Invalid kitchen printer port');
   if (s.kotEnabled && !isIP(s.kotPrinterIp)) throw fail(400, 'Enter a valid kitchen printer IP address');
 }

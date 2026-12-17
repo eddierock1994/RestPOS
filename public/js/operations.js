@@ -75,29 +75,47 @@ export function devicesTab(el) {
   load(); return () => { alive = false; };
 }
 export function kitchenTab(el) {
-  let alive = true;
+  let alive = true, loadNumber = 0;
   const s = state.settings;
   el.innerHTML = `<form class="panel"><h2>Wi-Fi kitchen printer</h2><p>ESC/POS TCP printer on the restaurant network. Reserve its IP on the router. This is separate from the USB bill printer.</p>
     <label class="check"><input type="checkbox" name="enabled" ${s.kotEnabled ? 'checked' : ''}> Enable kitchen printing</label>
     <label class="field">Printer IP<input name="ip" value="${esc(s.kotPrinterIp)}"></label>
     <label class="field">TCP port<input name="port" type="number" min="1" max="65535" value="${s.kotPrinterPort}"></label>
+    <label class="field">Connection / transmission timeout (seconds)<input name="timeout" type="number" min="1" max="60" value="${s.kotTimeoutSeconds || 15}"></label>
     <label class="field">Paper width<select name="width"><option value="80">80 mm</option><option value="58" ${Number(s.kotPaperWidth) === 58 ? 'selected' : ''}>58 mm</option></select></label>
     <label class="check"><input type="checkbox" name="cut" ${s.kotAutoCut ? 'checked' : ''}> Auto-cut</label>
     <button class="btn btn-primary">Save</button> <button type="button" class="btn" data-test>Test saved settings</button></form>
-    <div class="panel"><h2>Kitchen ticket queue</h2><p>“Sent” means data was transmitted, not that paper was verified. Failed/uncertain tickets pause later tickets. Check the kitchen before retrying. Retries are marked REPRINT.</p><button class="btn" data-refresh>Refresh</button><div data-list></div></div>`;
+    <div class="panel"><h2>Kitchen ticket queue</h2><p>Connection failures retry automatically before any ticket data is sent. If paper output is uncertain, check the kitchen before confirming or reprinting. Cancel print jobs to release a blocked queue; orders and audit history are retained.</p>
+      <div class="row"><button type="button" class="btn" data-refresh>Refresh</button><button type="button" class="btn btn-danger kitchen-print-cancel" data-cancel-all>Cancel all waiting print jobs</button></div>
+      <div data-health role="status"></div><div data-list></div></div>`;
   el.querySelector('form').onsubmit = async (e) => {
     e.preventDefault(); const f = e.target.elements;
-    try { await api('PUT', '/api/settings', { kotEnabled: f.enabled.checked, kotPrinterIp: f.ip.value, kotPrinterPort: Number(f.port.value), kotPaperWidth: Number(f.width.value), kotAutoCut: f.cut.checked }); await loadSettings(); toast('Kitchen printer saved'); } catch (e) { toastErr(e); }
+    try { await api('PUT', '/api/settings', { kotEnabled: f.enabled.checked, kotPrinterIp: f.ip.value, kotPrinterPort: Number(f.port.value), kotTimeoutSeconds: Number(f.timeout.value), kotPaperWidth: Number(f.width.value), kotAutoCut: f.cut.checked }); await loadSettings(); toast('Kitchen printer saved'); } catch (e) { toastErr(e); }
   };
   el.querySelector('[data-test]').onclick = async () => { try { await api('POST', '/api/kot/test'); toast('Kitchen test transmitted'); } catch (e) { toastErr(e); } };
   const load = async () => {
+    const request = ++loadNumber;
     try {
-      const rows = await api('GET', '/api/kot/jobs'); if (!alive) return;
+      const [rows, health] = await Promise.all([api('GET', '/api/kot/jobs'), api('GET', '/api/kot/health')]); if (!alive || request !== loadNumber) return;
+      const blocked = health.blocked;
+      el.querySelector('[data-health]').innerHTML = blocked ? `<div class="alert"><b>Queue paused at KOT #${blocked.id}. ${health.waiting} ticket(s) waiting.</b><p>${esc(blocked.error)}</p>
+        ${blocked.status === 'retrying' ? '<p>Connection will retry automatically, at most 30 seconds between attempts.</p>' : '<p>Check the kitchen, then confirm it printed, reprint it, or cancel the print job.</p>'}</div>` : `<p class="muted">${health.waiting} ticket(s) pending or printing.</p>`;
+      el.querySelector('[data-cancel-all]').disabled = !rows.some((r) => !['sent','cancelled'].includes(r.status));
       const list = el.querySelector('[data-list]');
-      list.innerHTML = rows.map((r) => `<details class="panel"><summary>KOT #${r.id} · ${esc(r.ticket.hall)} / ${esc(r.ticket.table)} · ${esc(r.status)} · ${esc(r.created_at)}</summary>
-        <p>${esc(r.error)}</p><p>${esc(r.ticket.actor)}</p>${r.ticket.changes.map((i) => `<p>${i.delta > 0 ? 'ADD' : 'CANCEL'} ${Math.abs(i.delta)} × ${esc(i.name)}</p>`).join('')}
-        ${['failed', 'uncertain'].includes(r.status) ? `<button class="btn" data-ack="${r.id}">Already printed — confirm paper output</button>` : ''}
-        ${['failed', 'uncertain', 'sent'].includes(r.status) ? `<button class="btn" data-retry="${r.id}">Reprint after kitchen check</button>` : ''}</details>`).join('') || '<p>No tickets yet.</p>';
+      const expanded = new Set([...list.querySelectorAll('details[open]')].map((d) => d.dataset.job));
+      list.innerHTML = rows.map((r) => `<details class="panel" data-job="${r.id}" ${expanded.has(String(r.id)) || blocked?.id === r.id ? 'open' : ''}><summary>KOT #${r.id} · ${esc(r.ticket.hall)} / ${esc(r.ticket.table)} · ${esc(r.status)} · ${esc(r.created_at)}</summary>
+        <p>${esc(r.error)}</p><p>${esc(r.ticket.actor)} · ${r.attempts} print attempt(s)</p>
+        ${r.error_details?.phase ? `<p class="muted">Last error: ${esc(r.error_details.code)} · ${esc(r.error_details.phase)} · ${esc(r.error_details.printerIp)}:${r.error_details.printerPort} · ${r.error_details.bytesWritten} bytes written</p>` : ''}
+        ${r.ticket.changes.map((i) => `<p>${i.delta > 0 ? 'ADD' : 'CANCEL'} ${Math.abs(i.delta)} × ${esc(i.name)}</p>`).join('')}
+        <div class="row">
+        ${['failed', 'uncertain', 'retrying'].includes(r.status) ? `<button type="button" class="btn btn-success" data-ack="${r.id}">Already printed — confirm paper output</button>` : ''}
+        ${['failed', 'uncertain', 'retrying', 'sent'].includes(r.status) ? `<button type="button" class="btn btn-primary" data-retry="${r.id}">Reprint after kitchen check</button>` : ''}
+        ${!['sent','cancelled'].includes(r.status) ? `<button type="button" class="btn btn-danger kitchen-print-cancel" data-cancel="${r.id}">Cancel print job</button>` : ''}
+        </div></details>`).join('') || '<p>No tickets yet.</p>';
+      list.querySelectorAll('[data-cancel]').forEach((b) => b.onclick = async () => {
+        if (!(await confirmBox('Cancel this print job and later waiting tickets for the same order? The order stays saved. Check the kitchen first: paper already printed cannot be recalled. Resend the current order when ready.', { okText: 'Cancel print job', danger: true }))) return;
+        try { const r = await api('POST', `/api/kot/jobs/${b.dataset.cancel}/cancel`, { confirmed: true }); toast(`${r.cancelled.length} print job(s) cancelled; orders retained`); await load(); } catch (e) { toastErr(e); }
+      });
       list.querySelectorAll('[data-ack]').forEach((b) => b.onclick = async () => {
         if (!(await confirmBox('Confirm you have physically verified this ticket printed in the kitchen. This resumes the queue without printing it again.', { okText: 'Paper output verified' }))) return;
         try { await api('POST', `/api/kot/jobs/${b.dataset.ack}/acknowledge`, { confirmed: true }); await load(); } catch (e) { toastErr(e); }
@@ -107,6 +125,10 @@ export function kitchenTab(el) {
         try { await api('POST', `/api/kot/jobs/${b.dataset.retry}/retry`, { confirmed: true }); await load(); } catch (e) { toastErr(e); }
       });
     } catch (e) { if (alive) toastErr(e); }
+  };
+  el.querySelector('[data-cancel-all]').onclick = async () => {
+    if (!(await confirmBox('Cancel every pending, retrying or blocked kitchen print job, including the active operation? Orders stay saved. Check the kitchen first; cancelling cannot recall paper already printed. Resend open orders when ready.', { okText: 'Cancel all waiting print jobs', danger: true }))) return;
+    try { const r = await api('POST', '/api/kot/cancel', { confirmed: true }); toast(`${r.cancelled.length} print job(s) cancelled; orders retained`); await load(); } catch (e) { toastErr(e); }
   };
   el.querySelector('[data-refresh]').onclick = load;
   load(); const timer = setInterval(load, 5000);

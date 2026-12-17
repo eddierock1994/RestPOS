@@ -116,7 +116,7 @@ test('KOT prints only deltas, cancellation corrections and controlled reprints',
   assert.match(buffers[3], /KOT REPRINT/);
 });
 
-test('failed tickets survive restart and block later tickets until explicitly retried', async (t) => {
+test('connection failures retry in order and interrupted printing becomes uncertain after restart', async (t) => {
   const { app, call, admin, mutate, tableId } = await setup(t);
   const unused = net.createServer();
   await new Promise((r) => unused.listen(0, '127.0.0.1', r));
@@ -127,7 +127,10 @@ test('failed tickets survive restart and block later tickets until explicitly re
   o = (await mutate('POST', `/api/tables/${tableId}/kot`, { orderId: o.id, revision: o.revision })).data.order;
   await app.drainKitchen();
   let jobs = (await call('GET', '/api/kot/jobs', undefined, admin)).data;
-  assert.equal(jobs[0].status, 'failed'); assert.match(jobs[0].error, /Printer/);
+  assert.equal(jobs[0].status, 'retrying'); assert.match(jobs[0].error, /Printer/);
+  assert.equal(jobs[0].error_details.phase, 'connect');
+  assert.equal(jobs[0].error_details.mayHavePrinted, false);
+  assert.ok(jobs[0].next_attempt_at > Date.now());
   o = (await mutate('POST', `/api/tables/${tableId}/items`, { code: '102', qty: 1, orderId: o.id, revision: o.revision })).data;
   await mutate('POST', `/api/tables/${tableId}/kot`, { orderId: o.id, revision: o.revision });
   await app.drainKitchen();
@@ -307,4 +310,96 @@ test('reason-free item changes remain audited and only sent items require kitche
   assert.equal(kitchen.changes[0].delta, -2);
   assert.equal((await mutate('POST', `/api/tables/${tableId}/kot`, { orderId: o.id, revision: o.revision })).status, 200);
   assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM kot_jobs WHERE order_id=?').get(o.id).n, 2);
+});
+
+test('a safe connection retry resumes the queue automatically when the printer returns', async (t) => {
+  const { app, call, admin, mutate, tableId } = await setup(t);
+  const fake = net.createServer((s) => s.resume());
+  await new Promise((r) => fake.listen(0, '127.0.0.1', r));
+  const port = fake.address().port;
+  await new Promise((r) => fake.close(r));
+  await call('PUT', '/api/settings', { kotEnabled: true, kotPrinterIp: '127.0.0.1', kotPrinterPort: port }, admin);
+  let o = (await mutate('POST', `/api/tables/${tableId}/items`, { code: '101', qty: 1, orderId: null, revision: 0 })).data;
+  await mutate('POST', `/api/tables/${tableId}/kot`, { orderId: o.id, revision: o.revision });
+  await app.drainKitchen();
+  let job = app.db.prepare('SELECT * FROM kot_jobs WHERE id=1').get();
+  assert.equal(job.status, 'retrying'); assert.ok(job.next_attempt_at > Date.now());
+  await app.drainKitchen();
+  assert.equal(app.db.prepare('SELECT attempts FROM kot_jobs WHERE id=1').get().attempts, 1);
+  await new Promise((r) => fake.listen(port, '127.0.0.1', r));
+  t.after(() => new Promise((r) => fake.close(r)));
+  app.db.prepare('UPDATE kot_jobs SET next_attempt_at=0 WHERE id=1').run();
+  await app.drainKitchen();
+  job = app.db.prepare('SELECT * FROM kot_jobs WHERE id=1').get();
+  assert.equal(job.status, 'sent'); assert.equal(job.attempts, 2);
+  assert.equal((await call('GET', '/api/kot/health')).data.blocked, null);
+});
+
+test('cancel releases blocked prints, cancels dependent deltas and preserves orders for resending', async (t) => {
+  const { app, call, admin, device, mutate, tableId } = await setup(t);
+  await call('PUT', '/api/settings', { kotEnabled: true, kotPrinterIp: '127.0.0.1' }, admin);
+  let o = (await mutate('POST', `/api/tables/${tableId}/items`, { code: '101', qty: 1, orderId: null, revision: 0 })).data;
+  o = (await mutate('POST', `/api/tables/${tableId}/kot`, { orderId: o.id, revision: o.revision })).data.order;
+  o = (await mutate('POST', `/api/tables/${tableId}/items`, { code: '101', qty: 1, orderId: o.id, revision: o.revision })).data;
+  await mutate('POST', `/api/tables/${tableId}/kot`, { orderId: o.id, revision: o.revision });
+  await call('POST', '/api/tables/2/items', { code: '102', qty: 1 });
+  await call('POST', '/api/tables/2/kot', {});
+  app.db.prepare("UPDATE kot_jobs SET status='failed',error='Printer timed out' WHERE id=1").run();
+  assert.equal((await call('POST', '/api/kot/jobs/1/cancel', { confirmed: true }, device)).status, 403);
+  assert.equal((await call('POST', '/api/kot/jobs/1/cancel', {}, admin)).status, 400);
+  assert.equal((await call('POST', '/api/kot/jobs/999/cancel', { confirmed: true }, admin)).status, 404);
+  const cancelled = await call('POST', '/api/kot/jobs/1/cancel', { confirmed: true }, admin);
+  assert.deepEqual(cancelled.data.cancelled, [1, 2]);
+  assert.deepEqual(app.db.prepare('SELECT status FROM kot_jobs ORDER BY id').all().map((j) => j.status), ['cancelled', 'cancelled', 'pending']);
+  const current = (await call('GET', `/api/tables/${tableId}/order`)).data.order;
+  assert.equal(current.status, 'open'); assert.equal(current.items[0].qty, 2);
+  assert.equal((await call('GET', `/api/tables/${tableId}/kot`)).data.changes[0].delta, 2);
+  const log = (await call('GET', `/api/activity?orderId=${o.id}`, undefined, admin)).data;
+  assert.equal(log.filter((r) => r.action === 'Kitchen print cancelled').length, 2);
+  const mock = t.mock.method(require('../server/printer'), 'print', async () => {});
+  await app.drainKitchen();
+  assert.equal(app.db.prepare('SELECT status FROM kot_jobs WHERE id=3').get().status, 'sent');
+  assert.equal(mock.mock.callCount(), 1);
+  assert.equal((await call('POST', '/api/kot/jobs/3/cancel', { confirmed: true }, admin)).status, 409);
+});
+
+test('clear all aborts an active print, empties the queue and allows later printing', async (t) => {
+  const { app, call, admin, mutate, tableId } = await setup(t);
+  await call('PUT', '/api/settings', { kotEnabled: true, kotPrinterIp: '127.0.0.1' }, admin);
+  let o = (await mutate('POST', `/api/tables/${tableId}/items`, { code: '101', qty: 1, orderId: null, revision: 0 })).data;
+  o = (await mutate('POST', `/api/tables/${tableId}/kot`, { orderId: o.id, revision: o.revision })).data.order;
+  await call('POST', '/api/tables/2/items', { code: '102', qty: 1 });
+  await call('POST', '/api/tables/2/kot', {});
+  let started, signal, count = 0;
+  const ready = new Promise((r) => started = r);
+  t.mock.method(require('../server/printer'), 'print', async (_, __, options) => {
+    count++; if (count > 1) return;
+    signal = options.signal; started();
+    await new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(Object.assign(new Error('Cancelled'), { code: 'ABORT_ERR' })), { once: true }));
+  });
+  const operation = app.drainKitchen(); await ready;
+  assert.equal((await call('POST', '/api/kot/cancel', {}, admin)).status, 400);
+  const result = await call('POST', '/api/kot/cancel', { confirmed: true }, admin);
+  await operation;
+  assert.deepEqual(result.data.cancelled, [1, 2]); assert.equal(signal.aborted, true);
+  assert.deepEqual(app.db.prepare('SELECT status FROM kot_jobs ORDER BY id').all().map((r) => r.status), ['cancelled', 'cancelled']);
+  const health = (await call('GET', '/api/kot/health')).data;
+  assert.equal(health.waiting, 0); assert.equal(health.failed, 0); assert.equal(health.blocked, null);
+  assert.equal((await call('GET', `/api/tables/${tableId}/order`)).data.order.items[0].qty, 1);
+  const resend = await mutate('POST', `/api/tables/${tableId}/kot`, { orderId: o.id, revision: o.revision });
+  assert.equal(resend.status, 200); assert.equal(resend.data.jobId, 3);
+  await app.drainKitchen();
+  assert.equal(app.db.prepare('SELECT status FROM kot_jobs WHERE id=3').get().status, 'sent');
+});
+
+test('a possible partial transmission requires kitchen review instead of automatic retries', async (t) => {
+  const { app, call, admin, mutate, tableId } = await setup(t);
+  await call('PUT', '/api/settings', { kotEnabled: true, kotPrinterIp: '127.0.0.1' }, admin);
+  const o = (await mutate('POST', `/api/tables/${tableId}/items`, { code: '101', qty: 1, orderId: null, revision: 0 })).data;
+  await mutate('POST', `/api/tables/${tableId}/kot`, { orderId: o.id, revision: o.revision });
+  const mock = t.mock.method(require('../server/printer'), 'print', async () => { throw Object.assign(new Error('Transmission timed out'), { code: 'ETIMEDOUT', phase: 'write', mayHavePrinted: true, bytesWritten: 100 }); });
+  await app.drainKitchen(); await app.drainKitchen();
+  const job = app.db.prepare('SELECT * FROM kot_jobs WHERE id=1').get();
+  assert.equal(job.status, 'uncertain'); assert.equal(mock.mock.callCount(), 1);
+  assert.equal(JSON.parse(job.error_details).bytesWritten, 100);
 });

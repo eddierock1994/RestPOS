@@ -7,15 +7,53 @@ const { execFile } = require('node:child_process');
 
 const RAW_PRINT_SCRIPT = path.join(__dirname, '..', 'scripts', 'raw-print.ps1');
 
-function sendToNetworkPrinter(buffer, host, port = 9100, timeoutMs = 7000) {
+function sendToNetworkPrinter(buffer, host, port = 9100, timeoutMs = 15000, { signal } = {}) {
   return new Promise((resolve, reject) => {
     if (!host) return reject(new Error('Printer IP address is not configured'));
-    const socket = net.createConnection({ host, port: Number(port) || 9100 });
-    socket.setTimeout(timeoutMs);
-    socket.on('connect', () => socket.end(buffer));
-    socket.on('timeout', () => { socket.destroy(); reject(new Error(`Printer ${host}:${port} timed out`)); });
-    socket.on('error', (e) => reject(new Error(`Printer ${host}:${port}: ${e.message}`)));
-    socket.on('close', (hadError) => { if (!hadError) resolve(); });
+    const started = Date.now();
+    const socket = new net.Socket();
+    let phase = 'connect', submitted = false, finished = false, settled = false, deadline, completion;
+    const details = () => ({ host, port: Number(port) || 9100, phase, mayHavePrinted: submitted,
+      bytesWritten: socket.bytesWritten, elapsedMs: Date.now() - started });
+    const settle = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadline); clearTimeout(completion);
+      signal?.removeEventListener('abort', abort);
+      const diagnostic = details();
+      socket.destroy();
+      if (error) { Object.assign(error, diagnostic); reject(error); }
+      else resolve(diagnostic);
+    };
+    const abort = () => settle(Object.assign(new Error(`Printer ${host}:${port}: print operation cancelled`), { code: 'ABORT_ERR' }));
+    const armDeadline = () => {
+      clearTimeout(deadline);
+      deadline = setTimeout(() => settle(Object.assign(new Error(`Printer ${host}:${port}: ${phase === 'connect' ? 'connection' : 'transmission'} timed out after ${timeoutMs / 1000}s${submitted ? '; paper output is unknown' : '; no ticket data sent'}`), { code: 'ETIMEDOUT' })), timeoutMs);
+    };
+    socket.on('error', (e) => settle(Object.assign(new Error(`Printer ${host}:${port}: ${e.message}`), { code: e.code })));
+    socket.on('connect', () => {
+      if (settled) return;
+      phase = 'write'; submitted = true; armDeadline();
+      socket.end(buffer);
+    });
+    socket.on('finish', () => {
+      if (settled) return;
+      finished = true;
+      clearTimeout(deadline);
+      // Raw printers need not close their half of the socket after accepting a ticket.
+      // Allow immediate errors to arrive, then finish without waiting for the printer's FIN.
+      completion = setTimeout(() => settle(), 100);
+    });
+    socket.on('close', () => {
+      if (settled) return;
+      if (finished) settle();
+      else settle(Object.assign(new Error(`Printer ${host}:${port}: connection closed before transmission completed`), { code: 'ECONNRESET' }));
+    });
+    if (signal?.aborted) return abort();
+    signal?.addEventListener('abort', abort, { once: true });
+    armDeadline();
+    try { socket.connect({ host, port: Number(port) || 9100 }); }
+    catch (e) { settle(Object.assign(new Error(`Printer ${host}:${port}: ${e.message}`), { code: e.code })); }
   });
 }
 
@@ -38,10 +76,10 @@ function sendToWindowsPrinter(buffer, printerName) {
   });
 }
 
-async function print(buffer, settings) {
+async function print(buffer, settings, { signal } = {}) {
   const copies = Math.max(1, Math.min(5, Number(settings.printCopies) || 1));
   for (let i = 0; i < copies; i++) {
-    if (settings.printerMode === 'network') await sendToNetworkPrinter(buffer, settings.printerIp, settings.printerPort);
+    if (settings.printerMode === 'network') await sendToNetworkPrinter(buffer, settings.printerIp, settings.printerPort, settings.networkTimeoutMs || 15000, { signal });
     else if (settings.printerMode === 'windows') await sendToWindowsPrinter(buffer, settings.printerName);
     else throw new Error('Printer mode is "browser" - printing is done from the browser');
   }
@@ -71,4 +109,4 @@ function listWindowsPrinters() {
   });
 }
 
-module.exports = { print, listWindowsPrinters };
+module.exports = { print, listWindowsPrinters, sendToNetworkPrinter };

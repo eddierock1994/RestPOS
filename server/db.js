@@ -24,6 +24,7 @@ const DEFAULT_SETTINGS = {
   kotPrinterPort: 9100,
   kotPaperWidth: 80,
   kotAutoCut: true,
+  kotTimeoutSeconds: 15,
   printerMode: 'browser', // browser | windows | network
   printerName: '',
   printerIp: '',
@@ -166,6 +167,7 @@ CREATE TABLE IF NOT EXISTS device_requests (
   response TEXT NOT NULL,
   PRIMARY KEY(device_id, request_id)
 );
+CREATE INDEX IF NOT EXISTS idx_kot_jobs_status ON kot_jobs(status, id);
 `;
 
 function hashPin(pin, salt = crypto.randomBytes(16).toString('hex')) {
@@ -183,6 +185,9 @@ function verifyPin(pin, stored) {
 
 // Schema upgrades for databases created by earlier versions.
 function migrate(db) {
+  const jobCols = db.prepare('PRAGMA table_info(kot_jobs)').all().map((c) => c.name);
+  if (!jobCols.includes('next_attempt_at')) db.exec('ALTER TABLE kot_jobs ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0');
+  if (!jobCols.includes('error_details')) db.exec("ALTER TABLE kot_jobs ADD COLUMN error_details TEXT NOT NULL DEFAULT '{}'");
   const cols = db.prepare('PRAGMA table_info(order_items)').all().map((c) => c.name);
   if (!cols.includes('category')) {
     db.exec("ALTER TABLE order_items ADD COLUMN category TEXT NOT NULL DEFAULT ''");

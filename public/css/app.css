@@ -57,6 +57,8 @@ button, input, select, textarea { font: inherit; }
 .btn-success { background: var(--success); border-color: var(--success); color: #fff; }
 .btn-success:hover { filter: brightness(.95); background: var(--success); }
 .btn-danger { background: #fff; border-color: var(--danger); color: var(--danger); }
+.kitchen-print-cancel { background: var(--danger); border-color: var(--danger); color: #fff; }
+.kitchen-print-cancel:hover { background: #991b1b; border-color: #991b1b; }
 .btn-warn { background: var(--busy); border-color: var(--busy); color: #fff; }
 .btn-sm { padding: 4px 10px; font-size: 13px; }
 .btn-lg { padding: 11px 18px; font-size: 16px; font-weight: 600; }
